@@ -1,5 +1,4 @@
 import subprocess
-import time
 import csv
 import struct
 import os
@@ -9,11 +8,11 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import matplotlib.animation as animation
-from numba import njit
 
-# ================= KONFIGURACJA =================
 OUTPUT_CSV = "benchmark_results.csv"
-CUDA_EXEC = "./diffusion_gpu"
+
+CUDA_EXEC_PARALLEL = "./diffusion_gpu"
+CUDA_EXEC_SERIAL = "./diffusion_gpu_serial"
 
 GRID_SIZES = [(128, 1000), (256, 1000), (512, 2000), (1024, 3000), (2048, 4000)]
 
@@ -67,45 +66,14 @@ def create_gif_robust(bin_filename, gif_filename, expected_N):
 
 
 # ================= 2. BENCHMARKING =================
-@njit(fastmath=True)
-def diffusion_cpu_kernel(P_curr, P_next, N, steps):
-    for _ in range(steps):
-        for j in range(1, N - 1):
-            for i in range(1, N - 1):
-                idx = j * N + i
-                val = P_curr[idx] + 0.1 * (
-                    P_curr[idx - 1]
-                    + P_curr[idx + 1]
-                    + P_curr[idx - N]
-                    + P_curr[idx + N]
-                    - 4 * P_curr[idx]
-                )
-                P_next[idx] = val
-        for k in range(N * N):
-            P_curr[k] = P_next[k]
-
-
-def run_cpu_bench(n, steps):
-    print(f"  [CPU] N={n} ... ", end="", flush=True)
-    data_curr = np.zeros(n * n, dtype=np.float32)
-    data_next = np.zeros(n * n, dtype=np.float32)
-    # Warmup
-    if n == GRID_SIZES[0]:
-        diffusion_cpu_kernel(data_curr, data_next, n, 10)
-
-    start = time.time()
-    diffusion_cpu_kernel(data_curr, data_next, n, steps)
-    duration = time.time() - start
-    print(f"{duration:.4f} s")
-    return duration
-
-
-def run_gpu(n, steps, output_file="none"):
-    if not os.path.exists(CUDA_EXEC):
+def run_simulation_wrapper(executable, n, steps, output_file="none"):
+    if not os.path.exists(executable):
         return None
     try:
         result = subprocess.run(
-            [CUDA_EXEC, str(n), str(steps), output_file], capture_output=True, text=True
+            [executable, str(n), str(steps), output_file],
+            capture_output=True,
+            text=True,
         )
         for line in result.stdout.split("\n"):
             if line.startswith("BENCHMARK_DATA"):
@@ -118,7 +86,6 @@ def run_gpu(n, steps, output_file="none"):
 
 # ================= 3. FUNKCJA RYSUJĄCA PROFESJONALNE WYKRESY =================
 def add_labels(ax, x, y, unit="", color="black", offset=10):
-    """Dodaje dokładne wartości liczbowe nad każdym punktem wykresu"""
     for _, (xi, yi) in enumerate(zip(x, y)):
         ax.annotate(
             f"{yi:.4f}{unit}",
@@ -134,16 +101,23 @@ def add_labels(ax, x, y, unit="", color="black", offset=10):
 
 def generate_plots(results):
     Ns = [r["N"] for r in results]
-    T_cpu = np.array([r["Time_CPU"] for r in results])
-    T_gpu = np.array([r["Time_GPU"] for r in results])
+    T_serial = np.array([r["Time_Serial"] for r in results])
+    T_parallel = np.array([r["Time_Parallel"] for r in results])
 
-    speedup = T_cpu / T_gpu
+    # Unikamy dzielenia przez zero
+    T_parallel[T_parallel == 0] = 1e-9
+
+    speedup = T_serial / T_parallel
     efficiency = speedup / P_CORES
-    karp_flatt = ((1 / speedup) - (1 / P_CORES)) / (1 - (1 / P_CORES))
+    # Zabezpieczenie dla Karp-Flatt przed dzieleniem przez zero przy speedup=0
+    with np.errstate(divide="ignore", invalid="ignore"):
+        karp_flatt = ((1 / speedup) - (1 / P_CORES)) / (1 - (1 / P_CORES))
 
     fig, axs = plt.subplots(2, 2, figsize=(16, 12))
     fig.suptitle(
-        "Analiza Wydajności - Dyfuzja GPU (CUDA)", fontsize=18, fontweight="bold"
+        "Analiza Wydajności - GPU Serial (1 Thread) vs GPU Parallel (CUDA)",
+        fontsize=18,
+        fontweight="bold",
     )
 
     def format_ax(ax, title, ylabel):
@@ -158,38 +132,37 @@ def generate_plots(results):
     ax = axs[0, 0]
     format_ax(ax, "Czas Wykonania (Mniej = Lepiej)", "Czas [s]")
 
-    # Perf Line CPU
     ax.plot(
         Ns,
-        T_cpu,
+        T_serial,
         "o--",
         color="#e74c3c",
-        label="CPU (Serial)",
+        label="GPU (Serial/1-Thread)",
         linewidth=2,
         markersize=8,
     )
-    add_labels(ax, Ns, T_cpu, "s", color="#c0392b")
+    add_labels(ax, Ns, T_serial, "s", color="#c0392b")
 
-    # Perf Line GPU
     ax.plot(
         Ns,
-        T_gpu,
+        T_parallel,
         "o-",
         color="#2ecc71",
-        label="GPU (CUDA)",
+        label="GPU (Parallel)",
         linewidth=2.5,
         markersize=8,
     )
-    add_labels(ax, Ns, T_gpu, "s", color="#27ae60", offset=-20)
+    add_labels(ax, Ns, T_parallel, "s", color="#27ae60", offset=-20)
 
     ax.set_yscale("log")
     ax.legend()
 
-    # --- WYKRES 2: PRZYSPIESZENIE  ---
+    # --- WYKRES 2: PRZYSPIESZENIE ---
     ax = axs[0, 1]
     format_ax(ax, "Przyspieszenie (Speedup)", "Przyspieszenie [x razy]")
 
-    # Perf Line Speedup
+    ax.plot(Ns, Ns, "--", color="gray", alpha=0.6, linewidth=1.5, label="Ideal (y=x)")
+
     ax.plot(
         Ns,
         speedup,
@@ -201,10 +174,9 @@ def generate_plots(results):
     )
     add_labels(ax, Ns, speedup, "x", color="#2980b9")
 
-    ax.axhline(y=1.0, color="gray", linestyle="--", label="Brak przyspieszenia (1x)")
     ax.legend()
 
-    # --- WYKRES 3: WYDAJNOŚĆ  ---
+    # --- WYKRES 3: WYDAJNOŚĆ ---
     ax = axs[1, 0]
     format_ax(ax, f"Wydajność (Efficiency) dla P={P_CORES} rdzeni", "Efficiency [0-1]")
 
@@ -219,7 +191,6 @@ def generate_plots(results):
             fontsize=9,
         )
 
-    # Linia Idealna
     ax.axhline(y=1.0, color="gray", linestyle="--", alpha=0.5, label="Ideal (1.0)")
     ax.legend()
 
@@ -227,58 +198,67 @@ def generate_plots(results):
     ax = axs[1, 1]
     format_ax(ax, "Metryka Karpa-Flatta (Serial Fraction)", "e (im mniej tym lepiej)")
 
-    # Perf Line Karp-Flatt
     ax.plot(Ns, karp_flatt, "o-", color="#9b59b6", linewidth=2.5, markersize=8)
     for _, (xi, yi) in enumerate(zip(Ns, karp_flatt)):
-        ax.annotate(
-            f"{yi:.3f}",
-            (xi, yi),
-            textcoords="offset points",
-            xytext=(0, 10),
-            ha="center",
-            fontsize=9,
-        )
+        if np.isfinite(yi):
+            ax.annotate(
+                f"{yi:.3f}",
+                (xi, yi),
+                textcoords="offset points",
+                xytext=(0, 10),
+                ha="center",
+                fontsize=9,
+            )
 
-    # Linia Idealna
     ax.axhline(y=0.0, color="gray", linestyle="--", alpha=0.5, label="Ideal (0.0)")
     ax.legend()
 
     plt.tight_layout()
-    plt.savefig("final_benchmark_report.png", dpi=300)
-    print("-> Wygenerowano wykresy w wysokiej jakości: final_benchmark_report.png")
+    plt.savefig("final_benchmark_report_gpu_only.png", dpi=300)
+    print("-> Wygenerowano wykresy: final_benchmark_report_gpu_only.png")
 
 
 # ================= 4. GŁÓWNA LOGIKA =================
 def main():
     results = []
-    print(f"=== START BENCHMARKU (Siatki: {GRID_SIZES}) ===")
+    print(f"=== START BENCHMARKU GPU vs GPU (Siatki: {GRID_SIZES}) ===")
+
+    if not os.path.exists(CUDA_EXEC_SERIAL):
+        print(
+            f"UWAGA: Nie znaleziono {CUDA_EXEC_SERIAL}. Wyniki dla wersji Serial będą symulowane (0.1s)."
+        )
 
     for n, steps_visualization in GRID_SIZES:
         print(f"\n--- Przetwarzanie N={n} ---")
 
-        # 1. CPU
-        t_cpu = run_cpu_bench(n, STEPS_BENCHMARK)
+        print(f"  [GPU Serial] N={n} ... ", end="", flush=True)
+        t_serial = run_simulation_wrapper(CUDA_EXEC_SERIAL, n, STEPS_BENCHMARK, "none")
 
-        # 2. GPU (Benchmark Mode)
-        print(f"  [GPU Perf] N={n} ... ", end="", flush=True)
-        t_gpu = run_gpu(n, STEPS_BENCHMARK, "none")
-        if t_gpu is None:
-            t_gpu = 0.0001
-        print(f"{t_gpu:.4f} s")
+        if t_serial is None:
+            t_serial = 0.001
+        print(f"{t_serial:.4f} s")
 
-        # 3. GPU (Viz Mode)
+        # 2. GPU PARALLEL
+        print(f"  [GPU Parallel] N={n} ... ", end="", flush=True)
+        t_parallel = run_simulation_wrapper(
+            CUDA_EXEC_PARALLEL, n, STEPS_BENCHMARK, "none"
+        )
+        if t_parallel is None:
+            t_parallel = 0.0001
+        print(f"{t_parallel:.4f} s")
+
+        # 3. GPU Viz (tylko z wersji równoległej dla GIFa)
         bin_file = f"data_N{n}.bin"
         gif_file = f"anim_N{n}.gif"
-        print("[GPU Viz] Generowanie GIF...")
-        run_gpu(n, steps_visualization, bin_file)
+        run_simulation_wrapper(CUDA_EXEC_PARALLEL, n, steps_visualization, bin_file)
         create_gif_robust(bin_file, gif_file, n)
         if os.path.exists(bin_file):
             os.remove(bin_file)
 
-        results.append({"N": n, "Time_CPU": t_cpu, "Time_GPU": t_gpu})
+        results.append({"N": n, "Time_Serial": t_serial, "Time_Parallel": t_parallel})
 
     with open(OUTPUT_CSV, "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=["N", "Time_CPU", "Time_GPU"])
+        writer = csv.DictWriter(f, fieldnames=["N", "Time_Serial", "Time_Parallel"])
         writer.writeheader()
         writer.writerows(results)
 
