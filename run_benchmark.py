@@ -15,15 +15,30 @@ OUTPUT_CSV = "benchmark_results.csv"
 CUDA_EXEC_PARALLEL = "./diffusion_gpu"
 SERIAL_EXEC = "./diffusion_serial"
 
-# GRID_SIZES = [(128, 1000), (256, 1000), (512, 2000), (1024, 3000), (2048, 4000)]
-GRID_SIZES = [(128, 1000), (256, 1000), (512, 2000), (1024, 3000)]
+# Format: (total_points, steps_for_visualization)
+TOTAL_POINTS = [
+    (2**16, 1000),  # 65,536 points = 256x256
+    (2**18, 1000),  # 262,144 points = 512x512
+    (2**20, 2000),  # 1,048,576 points = 1024x1024
+    # (2**22, 3000),  # 4,194,304 points = 2048x2048
+    # (2**24, 4000),  # 16,777,216 points = 4096x4096
+    # (2**25, 4000),
+    # (2**26, 4000),
+    # (2**27, 4000),
+    # (2**28, 4000),
+    # (2**29, 4000),
+]
 STEPS_BENCHMARK = 1000
-P_CORES = 3584
+
+GPU_MEMORY_BANDWIDTH_GB_S = 336.0
+BYTES_PER_POINT = 4  # float32
+STENCIL_READS = 1
+STENCIL_WRITES = 1
 
 # Animation settings
-BASE_FPS = 10  # Base FPS for smallest grid
-BASE_GRID_SIZE = 128  # Reference grid size
-FPS_SCALE_FACTOR = 1.5  # Exponential scaling factor
+BASE_FPS = 20
+BASE_GRID_SIZE = 128
+FPS_SCALE_FACTOR = 1.5
 
 
 def calculate_animation_fps(grid_size):
@@ -131,6 +146,36 @@ def create_gif_robust(bin_filename, gif_filename, expected_N):
     ax.set_title(f"Diffusion Simulation N={expected_N} (CUDA) | {fps} FPS")
     ax.axis("off")
 
+    # Save first frame
+    base_filename = gif_filename.rsplit(".", 1)[0]
+    first_frame_filename = f"{base_filename}_first.png"
+    fig_first, ax_first = plt.subplots(figsize=(6, 6))
+    im_first = ax_first.imshow(
+        np.clip(frames[0], vmin_log, vmax_log),
+        cmap="inferno",
+        norm=LogNorm(vmin=vmin_log, vmax=vmax_log),
+    )
+    plt.colorbar(im_first, ax=ax_first, label="Concentration P(x,y) [log scale]")
+    ax_first.set_title(f"N={expected_N} | Step: 0 [log scale]")
+    ax_first.axis("off")
+    fig_first.savefig(first_frame_filename, dpi=150, bbox_inches="tight")
+    plt.close(fig_first)
+
+    # Save last frame
+    last_frame_filename = f"{base_filename}_last.png"
+    last_step = (len(frames) - 1) * interval_file
+    fig_last, ax_last = plt.subplots(figsize=(6, 6))
+    im_last = ax_last.imshow(
+        np.clip(frames[-1], vmin_log, vmax_log),
+        cmap="inferno",
+        norm=LogNorm(vmin=vmin_log, vmax=vmax_log),
+    )
+    plt.colorbar(im_last, ax=ax_last, label="Concentration P(x,y) [log scale]")
+    ax_last.set_title(f"N={expected_N} | Step: {last_step} [log scale]")
+    ax_last.axis("off")
+    fig_last.savefig(last_frame_filename, dpi=150, bbox_inches="tight")
+    plt.close(fig_last)
+
     def update(frame_idx):
         frame_data = np.clip(frames[frame_idx], vmin_log, vmax_log)
         im.set_array(frame_data)
@@ -181,40 +226,54 @@ def add_labels(ax, x, y, unit="", color="black", offset=10):
 
 def generate_plots(results):
     """Generate comprehensive performance analysis plots."""
-    Ns = [r["N"] for r in results]
+    total_points = np.array([r["N"] for r in results])
+    grid_sides = np.sqrt(total_points).astype(int)
     T_serial = np.array([r["Time_Serial"] for r in results])
     T_parallel = np.array([r["Time_Parallel"] for r in results])
 
     T_parallel[T_parallel == 0] = 1e-9
 
     speedup = T_serial / T_parallel
-    efficiency = speedup / P_CORES
 
-    # Karp-Flatt metric calculation
-    with np.errstate(divide="ignore", invalid="ignore"):
-        karp_flatt = ((1 / speedup) - (1 / P_CORES)) / (1 - (1 / P_CORES))
+    # Throughput: points updated per second
+    throughput_serial = (total_points * STEPS_BENCHMARK) / T_serial / 1e9  # Gpoints/s
+    throughput_parallel = (
+        (total_points * STEPS_BENCHMARK) / T_parallel / 1e9
+    )  # Gpoints/s
+
+    # Bandwidth utilization
+    # Each point: 5 reads + 1 write = 6 * 4 bytes = 24 bytes per point per step
+    bytes_per_step = total_points * (STENCIL_READS + STENCIL_WRITES) * BYTES_PER_POINT
+    achieved_bandwidth = (bytes_per_step * STEPS_BENCHMARK) / T_parallel / 1e9  # GB/s
+    bandwidth_efficiency = achieved_bandwidth / GPU_MEMORY_BANDWIDTH_GB_S * 100  # %
 
     fig, axs = plt.subplots(2, 2, figsize=(16, 12))
     fig.suptitle(
-        "Performance Analysis - CPU Serial vs GPU Parallel (CUDA)",
+        "Performance Analysis - CPU Serial vs GPU Parallel (CUDA)\n2D Heat Diffusion Stencil",
         fontsize=18,
         fontweight="bold",
     )
 
-    def format_ax(ax, title, ylabel):
+    # X-axis labels as powers of 2
+    x_labels = [
+        f"$2^{{{int(np.log2(n))}}}$\n({int(np.sqrt(n))}²)" for n in total_points
+    ]
+
+    def format_ax(ax, title, ylabel, xlabel="Total Points N"):
         ax.set_title(title, fontsize=12, fontweight="bold")
-        ax.set_xlabel("Grid Size (N)", fontsize=10)
+        ax.set_xlabel(xlabel, fontsize=10)
         ax.set_ylabel(ylabel, fontsize=10)
-        ax.set_xticks(Ns)
-        ax.set_xticklabels([str(n) for n in Ns])
+        ax.set_xticks(range(len(total_points)))
+        ax.set_xticklabels(x_labels)
         ax.grid(True, which="both", linestyle="--", alpha=0.7)
 
     # --- Plot 1: Execution Time ---
     ax = axs[0, 0]
     format_ax(ax, "Execution Time (Lower = Better)", "Time [s]")
+    x_pos = range(len(total_points))
 
     ax.plot(
-        Ns,
+        x_pos,
         T_serial,
         "o--",
         color="#e74c3c",
@@ -222,10 +281,19 @@ def generate_plots(results):
         linewidth=2,
         markersize=8,
     )
-    add_labels(ax, Ns, T_serial, "s", color="#c0392b")
+    for i, (xi, yi) in enumerate(zip(x_pos, T_serial)):
+        ax.annotate(
+            f"{yi:.3f}s",
+            (xi, yi),
+            textcoords="offset points",
+            xytext=(0, 10),
+            ha="center",
+            fontsize=8,
+            color="#c0392b",
+        )
 
     ax.plot(
-        Ns,
+        x_pos,
         T_parallel,
         "o-",
         color="#2ecc71",
@@ -233,64 +301,105 @@ def generate_plots(results):
         linewidth=2.5,
         markersize=8,
     )
-    add_labels(ax, Ns, T_parallel, "s", color="#27ae60", offset=-20)
+    for i, (xi, yi) in enumerate(zip(x_pos, T_parallel)):
+        ax.annotate(
+            f"{yi:.3f}s",
+            (xi, yi),
+            textcoords="offset points",
+            xytext=(0, -15),
+            ha="center",
+            fontsize=8,
+            color="#27ae60",
+        )
 
     ax.set_yscale("log")
     ax.legend()
 
     # --- Plot 2: Speedup ---
     ax = axs[0, 1]
-    format_ax(ax, "Speedup Factor", "Speedup [x times]")
+    format_ax(ax, "Speedup Factor (GPU vs CPU)", "Speedup [x times]")
 
-    ax.plot(Ns, Ns, "--", color="gray", alpha=0.6, linewidth=1.5, label="Ideal (y=x)")
+    bars = ax.bar(x_pos, speedup, color="#3498db", alpha=0.8, edgecolor="black")
+    for i, (bar, s) in enumerate(zip(bars, speedup)):
+        ax.annotate(
+            f"{s:.1f}x",
+            (bar.get_x() + bar.get_width() / 2, bar.get_height()),
+            textcoords="offset points",
+            xytext=(0, 5),
+            ha="center",
+            fontsize=10,
+            fontweight="bold",
+            color="#2980b9",
+        )
 
-    ax.plot(
-        Ns,
-        speedup,
-        "o-",
-        color="#3498db",
-        linewidth=2.5,
-        markersize=8,
-        label="Achieved Speedup",
-    )
-    add_labels(ax, Ns, speedup, "x", color="#2980b9")
+    ax.axhline(y=1.0, color="red", linestyle="--", alpha=0.5, label="Break-even (1x)")
     ax.legend()
 
-    # --- Plot 3: Efficiency ---
+    # --- Plot 3: Throughput ---
     ax = axs[1, 0]
-    format_ax(ax, f"Parallel Efficiency (P={P_CORES} cores)", "Efficiency [0-1]")
+    format_ax(ax, "Computational Throughput", "Throughput [Gpoints/s]")
 
-    ax.plot(Ns, efficiency, "o-", color="#f1c40f", linewidth=2.5, markersize=8)
-    for _, (xi, yi) in enumerate(zip(Ns, efficiency)):
+    width = 0.35
+    x_arr = np.array(x_pos)
+
+    bars1 = ax.bar(
+        x_arr - width / 2,
+        throughput_serial,
+        width,
+        label="CPU Serial",
+        color="#e74c3c",
+        alpha=0.8,
+    )
+    bars2 = ax.bar(
+        x_arr + width / 2,
+        throughput_parallel,
+        width,
+        label="GPU Parallel",
+        color="#2ecc71",
+        alpha=0.8,
+    )
+
+    for bar in bars2:
         ax.annotate(
-            f"{yi:.2e}",
-            (xi, yi),
+            f"{bar.get_height():.2f}",
+            (bar.get_x() + bar.get_width() / 2, bar.get_height()),
             textcoords="offset points",
-            xytext=(0, 10),
+            xytext=(0, 3),
+            ha="center",
+            fontsize=8,
+        )
+
+    ax.legend()
+    ax.set_yscale("log")
+
+    # --- Plot 4: Memory Bandwidth Efficiency ---
+    ax = axs[1, 1]
+    format_ax(
+        ax,
+        f"GPU Memory Bandwidth Utilization\n(Peak: {GPU_MEMORY_BANDWIDTH_GB_S} GB/s)",
+        "Bandwidth Efficiency [%]",
+    )
+
+    bars = ax.bar(
+        x_pos, bandwidth_efficiency, color="#9b59b6", alpha=0.8, edgecolor="black"
+    )
+    for bar, bw, eff in zip(bars, achieved_bandwidth, bandwidth_efficiency):
+        ax.annotate(
+            f"{eff:.1f}%\n({bw:.0f} GB/s)",
+            (bar.get_x() + bar.get_width() / 2, bar.get_height()),
+            textcoords="offset points",
+            xytext=(0, 5),
             ha="center",
             fontsize=9,
         )
 
-    ax.axhline(y=1.0, color="gray", linestyle="--", alpha=0.5, label="Ideal (1.0)")
-    ax.legend()
-
-    # --- Plot 4: Karp-Flatt Metric ---
-    ax = axs[1, 1]
-    format_ax(ax, "Karp-Flatt Metric (Serial Fraction)", "e (lower = better)")
-
-    ax.plot(Ns, karp_flatt, "o-", color="#9b59b6", linewidth=2.5, markersize=8)
-    for _, (xi, yi) in enumerate(zip(Ns, karp_flatt)):
-        if np.isfinite(yi):
-            ax.annotate(
-                f"{yi:.3f}",
-                (xi, yi),
-                textcoords="offset points",
-                xytext=(0, 10),
-                ha="center",
-                fontsize=9,
-            )
-
-    ax.axhline(y=0.0, color="gray", linestyle="--", alpha=0.5, label="Ideal (0.0)")
+    ax.axhline(
+        y=100, color="green", linestyle="--", alpha=0.5, label="Theoretical Peak (100%)"
+    )
+    ax.axhline(
+        y=70, color="orange", linestyle="--", alpha=0.5, label="Good utilization (70%)"
+    )
+    ax.set_ylim(0, max(120, max(bandwidth_efficiency) * 1.2))
     ax.legend()
 
     plt.tight_layout()
@@ -323,28 +432,36 @@ def main():
         print_status("success", f"Found GPU parallel executable: {CUDA_EXEC_PARALLEL}")
 
     print_section("Benchmark Configuration")
-    print_status("info", f"Grid sizes: {[n for n, _ in GRID_SIZES]}")
+    print_status("info", f"Total points: {[n for n, _ in TOTAL_POINTS]}")
+    print_status("info", f"Grid sizes: {[int(np.sqrt(n)) for n, _ in TOTAL_POINTS]}")
     print_status("info", f"Benchmark steps: {STEPS_BENCHMARK}")
-    print_status("info", f"CUDA cores (for metrics): {P_CORES}")
+    print_status("info", f"GPU peak bandwidth: {GPU_MEMORY_BANDWIDTH_GB_S} GB/s")
 
     print_section("Running Benchmarks")
 
-    for n, steps_visualization in GRID_SIZES:
+    for total_n, steps_visualization in TOTAL_POINTS:
+        grid_side = int(np.sqrt(total_n))
+
         print(f"\n  {Colors.BOLD}{'─' * 50}{Colors.END}")
-        print(f"  {Colors.BOLD}Grid Size: N = {n}{Colors.END}")
+        print(
+            f"  {Colors.BOLD}Total Points: N = 2^{int(np.log2(total_n))} = {total_n:,}{Colors.END}"
+        )
+        print(f"  {Colors.BOLD}Grid: {grid_side} × {grid_side}{Colors.END}")
         print(f"  {Colors.BOLD}{'─' * 50}{Colors.END}")
 
-        print_status("running", f"CPU Serial (N={n})...")
-        t_serial = run_simulation_wrapper(SERIAL_EXEC, n, STEPS_BENCHMARK, "none")
+        print_status("running", "CPU Serial...")
+        t_serial = run_simulation_wrapper(
+            SERIAL_EXEC, grid_side, STEPS_BENCHMARK, "none"
+        )
         if t_serial is None:
             t_serial = 0.001
             print_status("warning", "Using fallback time (executable not found)")
         else:
             print_result("Time", t_serial, "s")
 
-        print_status("running", f"GPU Parallel (N={n})...")
+        print_status("running", "GPU Parallel...")
         t_parallel = run_simulation_wrapper(
-            CUDA_EXEC_PARALLEL, n, STEPS_BENCHMARK, "none"
+            CUDA_EXEC_PARALLEL, grid_side, STEPS_BENCHMARK, "none"
         )
         if t_parallel is None:
             t_parallel = 0.0001
@@ -355,17 +472,29 @@ def main():
         speedup = t_serial / t_parallel if t_parallel > 0 else 0
         print_result("Speedup", speedup, "x")
 
-        print_status("running", f"Generating animation (N={n})...")
-        bin_file = f"data_N{n}.bin"
-        gif_file = f"anim_N{n}.gif"
-        run_simulation_wrapper(CUDA_EXEC_PARALLEL, n, steps_visualization, bin_file)
-        create_gif_robust(bin_file, gif_file, n)
-        if os.path.exists(bin_file):
-            os.remove(bin_file)
-        if os.path.exists(gif_file):
-            print_status("success", f"Created: {gif_file}")
+        # Calculate throughput
+        throughput = (total_n * STEPS_BENCHMARK) / t_parallel / 1e9
+        print_result("GPU Throughput", throughput, "Gpoints/s")
 
-        results.append({"N": n, "Time_Serial": t_serial, "Time_Parallel": t_parallel})
+        # Skip GIF generation for large grids (very slow)
+        if grid_side <= 1024:
+            print_status("running", "Generating animation...")
+            bin_file = f"data_N{grid_side}.bin"
+            gif_file = f"anim_N{grid_side}.gif"
+            run_simulation_wrapper(
+                CUDA_EXEC_PARALLEL, grid_side, steps_visualization, bin_file
+            )
+            create_gif_robust(bin_file, gif_file, grid_side)
+            if os.path.exists(bin_file):
+                os.remove(bin_file)
+            if os.path.exists(gif_file):
+                print_status("success", f"Created: {gif_file}")
+        else:
+            print_status("info", "Skipping animation for large grid")
+
+        results.append(
+            {"N": total_n, "Time_Serial": t_serial, "Time_Parallel": t_parallel}
+        )
 
     print_section("Saving Results")
 
